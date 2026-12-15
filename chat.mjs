@@ -18,14 +18,16 @@ export async function createChat({atprotoDir, schema, pdsUrl, appviewUrl, dbUrl}
   await q(`truncate ${schema}.convos, ${schema}.members, ${schema}.messages, ${schema}.reactions, ${schema}.events restart identity cascade`)
 
   const profiles = new Map()
+  const PROFILE_TTL_MS = 30000
   async function profile(did) {
-    if (!profiles.has(did)) {
-      const r = await fetch(`${appviewUrl}/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(did)}`)
-      if (!r.ok) return {did, handle: 'unknown.invalid'}
-      const p = await r.json()
-      profiles.set(did, {$type: 'chat.bsky.actor.defs#profileViewBasic', did: p.did, handle: p.handle, displayName: p.displayName, avatar: p.avatar, associated: p.associated, chatDisabled: false, kind: {$type: 'chat.bsky.actor.defs#profileKindStandard'}})
-    }
-    return profiles.get(did)
+    const cached = profiles.get(did)
+    if (cached && cached.until > Date.now()) return cached.value
+    const r = await fetch(`${appviewUrl}/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(did)}`)
+    if (!r.ok) return {did, handle: 'unknown.invalid'}
+    const p = await r.json()
+    const value = {$type: 'chat.bsky.actor.defs#profileViewBasic', did: p.did, handle: p.handle, displayName: p.displayName, avatar: p.avatar, associated: p.associated, chatDisabled: false, kind: {$type: 'chat.bsky.actor.defs#profileKindStandard'}}
+    profiles.set(did, {value, until: Date.now() + PROFILE_TTL_MS})
+    return value
   }
 
   const sessions = new Map()
