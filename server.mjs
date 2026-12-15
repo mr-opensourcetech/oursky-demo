@@ -66,6 +66,58 @@ function json(res, code, value) {
   res.end(JSON.stringify(value))
 }
 
+function normalizeUsername(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim().toLowerCase().replace(/^@/, '').replace(/\.test$/, '')
+  if (!/^[a-z0-9](?:[a-z0-9-]{1,18}[a-z0-9])?$/.test(trimmed)) return null
+  return {username: trimmed, handle: `${trimmed}.test`}
+}
+
+function buildSessionAccount(session) {
+  return {
+    service: publicUrl + '/',
+    pdsUrl: publicUrl + '/',
+    did: session.did,
+    handle: session.handle,
+    email: session.email,
+    emailConfirmed: true,
+    emailAuthFactor: false,
+    accessJwt: session.accessJwt,
+    refreshJwt: session.refreshJwt,
+    active: true,
+    isSelfHosted: true,
+  }
+}
+
+async function readJsonBody(req, maxBytes = 4096) {
+  let body = ''
+  for await (const chunk of req) {
+    body += chunk
+    if (body.length > maxBytes) {
+      const err = new Error('Body too large')
+      err.status = 413
+      throw err
+    }
+  }
+  try {
+    return JSON.parse(body || '{}')
+  } catch {
+    const err = new Error('Invalid JSON body')
+    err.status = 400
+    throw err
+  }
+}
+
+async function pdsPost(xrpcPath, body, accessJwt) {
+  const headers = {'content-type': 'application/json'}
+  if (accessJwt) headers.authorization = `Bearer ${accessJwt}`
+  return fetch(`http://127.0.0.1:2583/xrpc/${xrpcPath}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  })
+}
+
 function proxy(req, res, port) {
   const rewritesSession = /^\/xrpc\/com\.atproto\.server\.(createSession|refreshSession|getSession)(?:\?|$)/.test(req.url)
   const headers = {...req.headers, host:port === 8081 ? req.headers.host : `localhost:${port}`}
@@ -122,14 +174,87 @@ const server = http.createServer(async (req, res) => {
     if(path === '/demo/login') {
       if(req.method !== 'POST' || req.headers.origin !== publicUrl) return json(res,403,{error:'Same-origin POST required'})
       if(!ready) return json(res,503,{error:'Seeding in progress'})
-      let body = ''
-      for await (const chunk of req) {body += chunk;if(body.length>1024)return json(res,413,{error:'Body too large'})}
-      const {handle} = JSON.parse(body)
+      const {handle} = await readJsonBody(req, 1024)
       if(!accounts.some(a => a.handle===handle))return json(res,400,{error:'Choose a seeded account'})
-      const login = await fetch('http://127.0.0.1:2583/xrpc/com.atproto.server.createSession',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({identifier:handle,password})})
+      const login = await pdsPost('com.atproto.server.createSession', {identifier: handle, password})
       if(!login.ok) return json(res,502,{error:'Local sign-in failed'})
       const session = await login.json()
-      return json(res,200,{service:publicUrl+'/',pdsUrl:publicUrl+'/',did:session.did,handle:session.handle,email:session.email,emailConfirmed:true,emailAuthFactor:false,accessJwt:session.accessJwt,refreshJwt:session.refreshJwt,active:true,isSelfHosted:true})
+      return json(res,200,buildSessionAccount(session))
+    }
+    if(path === '/oursky/signup') {
+      if(req.method !== 'POST' || req.headers.origin !== publicUrl) return json(res,403,{error:'Same-origin POST required'})
+      if(!ready) return json(res,503,{error:'Local network is starting'})
+      const payload = await readJsonBody(req, 2048)
+      const normalized = normalizeUsername(payload.username)
+      if(!normalized) return json(res,400,{error:'Username must be 3 to 20 lowercase letters, numbers, or hyphens'})
+      const userPassword = typeof payload.password === 'string' ? payload.password : ''
+      if(userPassword.length < 8 || userPassword.length > 128) return json(res,400,{error:'Password must be between 8 and 128 characters'})
+      const displayName = typeof payload.displayName === 'string' && payload.displayName.trim()
+        ? payload.displayName.trim().slice(0, 64)
+        : normalized.username
+      const createRes = await pdsPost('com.atproto.server.createAccount', {
+        handle: normalized.handle,
+        email: `${normalized.username}@oursky.local`,
+        password: userPassword,
+      })
+      const createBody = await createRes.json().catch(() => ({}))
+      if(!createRes.ok) {
+        const msg = String(createBody.message || '')
+        if(createRes.status === 400 && /handle|taken|exists|already/i.test(msg)) {
+          return json(res,409,{error:'Username is already taken'})
+        }
+        return json(res,createRes.status >= 400 && createRes.status < 500 ? createRes.status : 502,{error:msg || 'Could not create account'})
+      }
+      const {did, accessJwt} = createBody
+      const profileRes = await pdsPost('com.atproto.repo.putRecord', {
+        repo: did,
+        collection: 'app.bsky.actor.profile',
+        rkey: 'self',
+        record: {$type: 'app.bsky.actor.profile', displayName, description: ''},
+      }, accessJwt)
+      if(!profileRes.ok) return json(res,502,{error:'Failed to initialize profile'})
+      await pdsPost('com.atproto.repo.putRecord', {
+        repo: did,
+        collection: 'chat.bsky.actor.declaration',
+        rkey: 'self',
+        record: {$type: 'chat.bsky.actor.declaration', allowIncoming: 'all'},
+      }, accessJwt)
+      await pdsPost('app.bsky.actor.putPreferences', {
+        preferences: [
+          {$type: 'app.bsky.actor.defs#personalDetailsPref', birthDate: '1990-01-15T00:00:00.000Z'},
+          {$type: 'app.bsky.actor.defs#savedFeedsPrefV2', items: [{id: 'following', type: 'timeline', value: 'following', pinned: true}]},
+          {$type: 'app.bsky.actor.defs#bskyAppStatePref', queuedNudges: []},
+          {$type: 'app.bsky.actor.defs#labelersPref', labelers: []},
+        ],
+      }, accessJwt)
+      const starterFollows = accounts.slice(0, 6)
+      for (const starter of starterFollows) {
+        await pdsPost('com.atproto.repo.createRecord', {
+          repo: did,
+          collection: 'app.bsky.graph.follow',
+          record: {$type: 'app.bsky.graph.follow', subject: starter.did, createdAt: new Date().toISOString()},
+        }, accessJwt)
+      }
+      await network.processAll(10000)
+      return json(res,201,buildSessionAccount({
+        ...createBody,
+        email: `${normalized.username}@oursky.local`,
+      }))
+    }
+    if(path === '/oursky/login') {
+      if(req.method !== 'POST' || req.headers.origin !== publicUrl) return json(res,403,{error:'Same-origin POST required'})
+      if(!ready) return json(res,503,{error:'Local network is starting'})
+      const payload = await readJsonBody(req, 2048)
+      const normalized = normalizeUsername(payload.username)
+      const userPassword = typeof payload.password === 'string' ? payload.password : ''
+      if(!normalized || !userPassword) return json(res,400,{error:'Enter both username and password'})
+      const login = await pdsPost('com.atproto.server.createSession', {
+        identifier: normalized.handle,
+        password: userPassword,
+      })
+      if(!login.ok) return json(res,401,{error:'Invalid username or password'})
+      const session = await login.json()
+      return json(res,200,buildSessionAccount(session))
     }
     if(path.startsWith('/xrpc/com.atproto.admin.') || path.startsWith('/xrpc/tools.ozone.'))return json(res,403,{error:'Admin API not exposed by demo'})
     if(path.startsWith('/xrpc/chat.'))return chat ? await chat.handle(req,res,new URL(req.url,publicUrl)) : json(res,503,{error:'Chat is starting'})
@@ -141,7 +266,7 @@ const server = http.createServer(async (req, res) => {
     return proxy(req,res,8081)
   } catch(error) {
     console.error('Gateway request failed:',error.message)
-    if(!res.headersSent)json(res,500,{error:'Local demo request failed'})
+    if(!res.headersSent)json(res,error.status||500,{error:error.status?error.message:'Local demo request failed'})
   }
 })
 server.on('upgrade',(req,socket,head)=>{
